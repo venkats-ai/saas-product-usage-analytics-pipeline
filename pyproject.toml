@@ -1,0 +1,17 @@
+[project]
+name = "saas-product-usage-analytics-pipeline"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "venkats-ai", email = "venkatsaip095@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+saas-product-usage-analytics-pipeline = "saas_product_usage_analytics_pipeline:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
