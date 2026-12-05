@@ -1,0 +1,13 @@
+{
+  "batch_id": "auto_5f80f9b643bcc465",
+  "schema_version": "1.0",
+  "created_at": "2026-12-05T11:20:52Z",
+  "files": [
+    {
+      "file_key": "source/events_B00-15_initial1dup.ndjson",
+      "record_count": 15,
+      "size_bytes": 3000,
+      "sha256": "6973b968a3618f56c9adda9d8eb8d19a082a08161cfb605f9fb6fb4395b9694e"
+    }
+  ]
+}

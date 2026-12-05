@@ -1,0 +1,13 @@
+{
+  "batch_id": "auto_796a3f6f4d4aa4da",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T11:40:50Z",
+  "files": [
+    {
+      "file_key": "source/events_B07-1k_good_run2_recovery_replay.ndjson",
+      "record_count": 1000,
+      "size_bytes": 193267,
+      "sha256": "72eb72f023997697ad72df649df62165d81229b5c4f5c36766a146db4964e388"
+    }
+  ]
+}

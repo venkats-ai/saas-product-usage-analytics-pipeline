@@ -1,0 +1,13 @@
+{
+  "batch_id": "auto_71983aec674a8cd0",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T14:59:33Z",
+  "files": [
+    {
+      "file_key": "source/events-1m_B10_scale.ndjson",
+      "record_count": 1000000,
+      "size_bytes": 278418774,
+      "sha256": "05072b71bf7fb980e91ad81613490192d0ef68287c05e60b3227e08b3e3dc324"
+    }
+  ]
+}

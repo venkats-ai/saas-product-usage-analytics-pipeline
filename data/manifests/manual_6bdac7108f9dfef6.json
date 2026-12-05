@@ -1,0 +1,13 @@
+{
+  "batch_id": "manual_6bdac7108f9dfef6",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T02:20:30Z",
+  "files": [
+    {
+      "file_key": "source/events_B06b-bad_utf8_corrupt.ndjson",
+      "record_count": 100,
+      "size_bytes": 19390,
+      "sha256": "43ffb2218c1d00d53b99a7ccbdaa9a5ef362bfbaadcbcbabcdde115b8c0aaa32"
+    }
+  ]
+}

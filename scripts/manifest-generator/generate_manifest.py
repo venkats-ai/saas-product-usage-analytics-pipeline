@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import re
 import sys
 import tempfile
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -29,6 +30,23 @@ DEFAULT_MANIFEST_PREFIX = "manifests/"
 DEFAULT_SCHEMA_VERSION = "1.0"
 CHUNK_SIZE = 1024 * 1024
 MAX_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024  # S3 PutObject limit; multipart is intentionally not used here.
+_BATCH_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _find_repo_root() -> Path:
+    """Walk up from this script to locate the project root; fall back to cwd."""
+    script_dir = Path(__file__).resolve().parent
+    for candidate in (script_dir, *script_dir.parents):
+        if (
+            (candidate / ".env").is_file()
+            or (candidate / "pyproject.toml").is_file()
+            or (candidate / ".git").exists()
+        ):
+            return candidate
+    return Path.cwd()
+
+
+DEFAULT_LOCAL_MANIFEST_DIR = _find_repo_root() / "data" / "manifests"
 
 
 def _normalise_prefix(prefix: str, option_name: str) -> str:
@@ -43,12 +61,11 @@ def _validate_batch_id(batch_id: str) -> str:
         not batch_id
         or batch_id != batch_id.strip()
         or batch_id in {".", ".."}
-        or "/" in batch_id
-        or "\\" in batch_id
+        or not _BATCH_ID_PATTERN.fullmatch(batch_id)
     ):
         raise ValueError(
-            "--batch-id must be non-empty, have no surrounding whitespace, "
-            "and must not contain path separators or be '.'/'..'."
+            "--batch-id must be 1-128 characters, start with a letter or digit, "
+            "and contain only letters, digits, period, underscore, or hyphen."
         )
     return batch_id
 
@@ -142,8 +159,6 @@ def _measure_s3_object(
             temporary.seek(0)
             record_count = 0
             try:
-                import io
-
                 text_stream = io.TextIOWrapper(temporary, encoding="utf-8", errors="strict", newline="")
                 for line in text_stream:
                     content = line.rstrip("\r\n")
@@ -291,7 +306,6 @@ def _put_local_source_immutably(s3: Any, *, bucket: str, key: str, path: Path) -
                 IfNoneMatch="*",
             )
     except Exception as exc:
-        # Preserve the underlying AWS exception while adding actionable immutability context.
         response = getattr(exc, "response", {}) or {}
         code = str(response.get("Error", {}).get("Code", ""))
         status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -415,8 +429,9 @@ def _resolve_manifest_key(batch_id: str, manifest_prefix: str, supplied_key: str
 
 def _load_dotenv_if_available() -> None:
     """Load the project .env without overriding variables already set in the shell."""
-    env_path = Path.cwd() / ".env"
-    if not env_path.is_file():
+    candidates = (_find_repo_root() / ".env", Path.cwd() / ".env")
+    env_path = next((p for p in candidates if p.is_file()), None)
+    if env_path is None:
         return
     try:
         from dotenv import load_dotenv  # type: ignore
@@ -424,7 +439,6 @@ def _load_dotenv_if_available() -> None:
         return
     except ImportError:
         pass
-    # Small fallback parser so this utility does not require python-dotenv.
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -463,8 +477,11 @@ def _discover_unmanifested_s3_objects(
         for item in page.get("Contents", []):
             key = item.get("Key", "")
             if key.lower().endswith(".ndjson") and key not in referenced:
-                discovered.append({"key": key, "etag": str(item.get("ETag", "")),
-                                   "last_modified": str(item.get("LastModified", ""))})
+                discovered.append({
+                    "key": key,
+                    "etag": str(item.get("ETag", "")),
+                    "last_modified": str(item.get("LastModified", "")),
+                })
     discovered.sort(key=lambda item: item["key"])
     return discovered
 
@@ -499,15 +516,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="Allowed source key prefix (default: source/)")
     parser.add_argument("--schema-version", default=DEFAULT_SCHEMA_VERSION)
     parser.add_argument("--created-at", help="Timezone-aware ISO-8601 timestamp; defaults to current UTC time.")
-    parser.add_argument("--output", type=Path,
-                        help="Local manifest output path; defaults to manifests/<batch-id>.json")
+    parser.add_argument(
+        "--output", type=Path,
+        help=f"Local manifest output path; defaults to {DEFAULT_LOCAL_MANIFEST_DIR / '<batch-id>.json'}",
+    )
     parser.add_argument("--overwrite", action="store_true",
                         help="Allow replacing an existing local manifest file.")
 
     parser.add_argument("--bucket", default=os.getenv("S3_BUCKET"),
                         help="S3 bucket (defaults to S3_BUCKET environment variable).")
-    parser.add_argument("--region", default=os.getenv("AWS_REGION"),
-                        help="AWS region (defaults to AWS_REGION environment variable / boto3 config).")
+    parser.add_argument("--region", default=(os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")),
+                        help="AWS region (defaults to AWS_REGION / AWS_DEFAULT_REGION / boto3 config).")
     parser.add_argument("--profile", default=(os.getenv("AWS_PROFILE") or None),
                         help="AWS shared-credentials profile; blank means use boto3's default credential chain.")
     parser.add_argument("--upload-source", action="store_true",
@@ -599,8 +618,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "created_at": _parse_created_at(args.created_at),
             "files": manifest_entries,
         }
-        output_path = args.output or Path("manifests") / f"{batch_id}.json"
-        _write_json_atomically(output_path, manifest, args.overwrite)
+
+        output_path = args.output or (DEFAULT_LOCAL_MANIFEST_DIR / f"{batch_id}.json")
+        if output_path.exists() and not args.overwrite:
+            raise FileExistsError(
+                f"Manifest already exists: {output_path}. Use --overwrite only if you intend to replace it."
+            )
 
         s3_manifest_key = None
         if args.upload_manifest:
@@ -611,6 +634,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Manifest uploaded: s3://{args.bucket}/{s3_manifest_key}")
             if manifest_version:
                 print(f"Manifest VersionId: {manifest_version}")
+
+        _write_json_atomically(output_path, manifest, args.overwrite)
 
         print(f"Manifest created locally: {output_path.resolve()}")
         print(f"Batch ID: {manifest['batch_id']}")

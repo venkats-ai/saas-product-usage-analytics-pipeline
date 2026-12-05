@@ -1,0 +1,10 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    tables:
+      - name: raw_events
+        description: >
+          Raw SaaS product usage events ingested into Snowflake.
+          Original JSON payload and ingestion metadata are preserved.

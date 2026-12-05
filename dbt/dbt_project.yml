@@ -1,0 +1,17 @@
+name: 'dbt_saas_analytics'
+version: '1.0.0'
+
+profile: 'dbt_saas_analytics'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  dbt_saas_analytics:
+    +materialized: table

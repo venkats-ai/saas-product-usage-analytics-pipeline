@@ -1,0 +1,14 @@
+dbt_saas_analytics:
+  outputs:
+    dev:
+      type: snowflake
+      account: "{{ env_var('SNOW_ACCOUNT') }}"
+      user: "{{ env_var('SNOW_USER') }}"
+      password: "{{ env_var('SNOW_PASSWORD') }}"
+      role: "{{ env_var('SNOW_ROLE') }}"
+      warehouse: "{{ env_var('SNOW_WAREHOUSE') }}"
+      database: "{{ env_var('SNOW_DATABASE') }}"
+      schema: staging
+      threads: 4
+      
+  target: dev

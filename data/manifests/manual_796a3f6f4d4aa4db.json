@@ -1,0 +1,13 @@
+{
+  "batch_id": "manual_796a3f6f4d4aa4db",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T11:40:50Z",
+  "files": [
+    {
+      "file_key": "source/events_B07-bad_corrupt.ndjson",
+      "record_count": 100,
+      "size_bytes": 19289,
+      "sha256": "72eb72f023997697ad72df649df62165d81229b5c4f5c36766a146db4964e388"
+    }
+  ]
+}

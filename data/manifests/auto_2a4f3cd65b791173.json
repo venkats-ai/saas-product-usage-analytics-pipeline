@@ -1,0 +1,13 @@
+{
+  "batch_id": "auto_2a4f3cd65b791173",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T14:08:40Z",
+  "files": [
+    {
+      "file_key": "source/events-50k_B08_scale.ndjson",
+      "record_count": 50000,
+      "size_bytes": 13870753,
+      "sha256": "fcf079a560c60d01b5fb24f27485618f1a2331ea1fcbec428e0b254b5409684d"
+    }
+  ]
+}

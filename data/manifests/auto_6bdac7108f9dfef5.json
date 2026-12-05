@@ -1,0 +1,13 @@
+{
+  "batch_id": "auto_6bdac7108f9dfef5",
+  "schema_version": "1.0",
+  "created_at": "2026-12-01T02:20:30Z",
+  "files": [
+    {
+      "file_key": "source/events_B06a-5k_row_rejects.ndjson",
+      "record_count": 5000,
+      "size_bytes": 924158,
+      "sha256": "26d19ffeefa16a3519f41e1b5999a6a14fdfbdfb93d6204aa8ab718c1cc64328"
+    }
+  ]
+}
