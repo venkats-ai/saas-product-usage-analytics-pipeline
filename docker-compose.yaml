@@ -26,8 +26,8 @@ x-airflow-common: &airflow-common
     AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
 
     # Airflow security
-    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
-    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_API_JWT_KEY:?Set AIRFLOW_API_JWT_KEY in .env}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env.airflow}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_API_JWT_KEY:?Set AIRFLOW_API_JWT_KEY in .env.airflow}
     AIRFLOW__API_AUTH__JWT_ISSUER: airflow
 
     # Airflow 3 internal execution API
@@ -45,9 +45,9 @@ x-airflow-common: &airflow-common
     S3_BUCKET: ${S3_BUCKET}
     S3_SOURCE_PREFIX: ${S3_SOURCE_PREFIX:-source/}
     S3_MANIFEST_PREFIX: ${S3_MANIFEST_PREFIX:-manifests/}
-    SNOW_ACCOUNT: ${SNOW_ACCOUNT:?Set SNOW_ACCOUNT in .env}
-    SNOW_WAREHOUSE: ${SNOW_WAREHOUSE:?Set SNOW_WAREHOUSE in .env}
-    SNOW_DATABASE: ${SNOW_DATABASE:?Set SNOW_DATABASE in .env}
+    SNOW_ACCOUNT: ${SNOW_ACCOUNT:?Set SNOW_ACCOUNT in .env.airflow}
+    SNOW_WAREHOUSE: ${SNOW_WAREHOUSE:?Set SNOW_WAREHOUSE in .env.airflow}
+    SNOW_DATABASE: ${SNOW_DATABASE:?Set SNOW_DATABASE in .env.airflow}
     SNOW_USER: ${SNOW_USER}
     SNOW_PASSWORD: ${SNOW_PASSWORD}
     SNOW_ROLE: ${SNOW_ROLE}
@@ -236,7 +236,7 @@ services:
     command: celery worker
 
     env_file:
-      - ./.env
+      - ./.env.airflow
 
     environment:
       <<: *airflow-common-env
@@ -244,10 +244,10 @@ services:
       INGESTION_TIMEOUT_SECONDS: ${INGESTION_TIMEOUT_SECONDS}
 
       # AWS credentials for S3 ingestion subprocess
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
-      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
-      AWS_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env.airflow}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env.airflow}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env.airflow}
+      AWS_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env.airflow}
 
       # Graceful Celery worker shutdown
       DUMB_INIT_SETSID: "0"
@@ -268,7 +268,7 @@ services:
       - ./dbt:/opt/airflow/dbt
 
       # Root .env required by ingestion script
-      - ./.env:/opt/airflow/.env:ro
+      - ./.env.airflow:/opt/airflow/.env.airflow:ro
 
     healthcheck:
       test:
@@ -302,10 +302,10 @@ services:
       <<: *airflow-common-env
 
       # AWS credentials for deferred S3 sensor execution
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
-      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
-      AWS_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env.airflow}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env.airflow}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env.airflow}
+      AWS_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env.airflow}
 
       AIRFLOW_CONN_AWS_DEFAULT: "aws://"
 

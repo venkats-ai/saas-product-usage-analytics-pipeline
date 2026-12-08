@@ -1,17 +1,28 @@
-#!/usr/bin/env python3
 """Manifest-driven S3 NDJSON ingestion into Snowflake Bronze.
 
 Architecture contract:
 - Only manifests discovered under S3_MANIFEST_PREFIX trigger ingestion.
 - Each manifest lists exact S3 object keys under S3_SOURCE_PREFIX.
 - Files are immutable and identified by (SOURCE_BUCKET, SOURCE_OBJECT_KEY).
-- Valid records are staged to the loader user stage (@~) and COPYed into RAW.RAW_EVENTS.
-- Structural / Snowflake-VARIANT-incompatible records go to OPS.INGEST_REJECTS.
+- Runtime configuration is loaded from .env.airflow only (never .env.admin).
+- Supports two execution paths selected via --load-mode (or INGESTION_LOAD_MODE):
+  1. copy_into (fast path with exact fallback):
+     - HeadObject verifies size_bytes, optional ETag, and latest S3 VersionId.
+     - COPY INTO RAW.RAW_EVENTS from RAW.<SNOW_STAGE_NAME> using ON_ERROR = ABORT_STATEMENT
+       and no FORCE inside the atomic audit transaction.
+     - Post-COPY in-transaction assertions enforce exact row count, object-root payload,
+       and no U+0000 characters.
+     - Data/contract violations roll back and fall back to the Python path so rejects stay
+       byte-exact. Infrastructure/auth/0-files-processed errors never fall back.
+  2. python (exact path):
+     - Downloads pinned S3 object, verifies size/SHA-256/record count, validates every
+       record strictly, stages CSV spools to @~, and COPYs Bronze + rejects atomically.
 - Audit registration is committed separately via atomic MERGE; Bronze + rejects +
   LOADED update are committed atomically after acquiring a DML lock on OPS.INGESTION_AUDIT.
 
 This script does not create or alter database objects. pre_infra_setup.py remains
-responsible for warehouse, database, schemas, tables, constraints, ownership, and privileges.
+responsible for warehouse, database, schemas, tables, stage, file format, constraints,
+ownership, and privileges.
 """
 
 from __future__ import annotations
@@ -19,13 +30,16 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import gzip
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,7 +60,7 @@ from botocore.exceptions import (
     ReadTimeoutError,
     ResponseStreamingError,
 )
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 import snowflake.connector
 from snowflake.connector import SnowflakeConnection
 from snowflake.connector import errors as sf_errors
@@ -57,14 +71,80 @@ from snowflake.connector import errors as sf_errors
 # ---------------------------------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(PROJECT_ROOT / ".env")
+
+ADMIN_ONLY_ENV_KEYS: tuple[str, ...] = (
+    "SNOW_USER",
+    "SNOW_PASSWORD",
+    "SNOW_ADMIN_PRIVATE_KEY_PATH",
+    "SNOW_STAGE_AWS_KEY_ID",
+    "SNOW_STAGE_AWS_SECRET_KEY",
+)
+
+
+def _load_runtime_env() -> None:
+    """Load runtime-only .env.airflow (never .env.admin); fallback to .env if absent."""
+    runtime_env = Path(
+        os.getenv("SNOW_RUNTIME_ENV_FILE") or (PROJECT_ROOT / ".env.airflow")
+    )
+    legacy_env = PROJECT_ROOT / ".env"
+
+    if runtime_env.is_file():
+        runtime_vals = dotenv_values(runtime_env)
+        leaked = [
+            key
+            for key in ADMIN_ONLY_ENV_KEYS
+            if (runtime_vals.get(key) or "").strip()
+        ]
+        if leaked:
+            raise RuntimeError(
+                f"Security violation: admin/stage-key credential(s) {', '.join(leaked)} "
+                f"found in {runtime_env}. Move them into .env.admin."
+            )
+        load_dotenv(runtime_env, override=False)
+    elif legacy_env.is_file():
+        load_dotenv(legacy_env, override=False)
+
+
+_load_runtime_env()
 
 SNOWFLAKE_MAX_FIELD_BYTES = 16 * 1024 * 1024  # 16 MB Snowflake VARIANT/VARCHAR ceiling
 MAX_SIGNED_INT64 = (1 << 63) - 1
+IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,254}$")
+VALID_LOAD_MODES = ("python", "copy_into")
+
+# Explicit Snowflake errno values representing file/record parsing or data-contract
+# failures during COPY INTO. Infrastructure, IAM, stage, and lock errors are excluded.
+SNOWFLAKE_COPY_DATA_ERRNOS = frozenset(
+    {
+        100038,  # Numeric value out of range
+        100065,  # Field delimiter / record structure error
+        100066,  # Invalid UTF-8 / unexpected character in record
+        100067,  # End of record reached unexpectedly
+        100068,  # Record/field parsing error
+        100069,  # Error parsing JSON
+        100071,  # Failed to cast variant/field value
+        100072,  # NULL result in a non-nullable column
+        100078,  # String/VARIANT exceeds maximum length (16 MB)
+        100080,  # Max LOB/field size exceeded
+        100081,  # Field/record size limit exceeded
+    }
+)
 
 
 def env_text(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = env_text(name)
+    if not raw:
+        return default
+    normalized = raw.lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise RuntimeError(f"{name} must be a boolean value (true/false); received {raw!r}")
 
 
 def env_int(name: str, default: int) -> int:
@@ -95,6 +175,43 @@ def normalized_prefix(value: str) -> str:
     return f"{value}/" if value else ""
 
 
+def _validate_identifier(name: str, value: str) -> str:
+    cleaned = value.strip().upper()
+    if not IDENTIFIER_PATTERN.match(cleaned):
+        raise RuntimeError(
+            f"{name}={value!r} must be a valid unquoted Snowflake identifier."
+        )
+    return cleaned
+
+
+def _resolve_optional_path(raw: str) -> Path | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        candidate = (PROJECT_ROOT / candidate).resolve()
+    return candidate
+
+
+def _load_private_key_der(key_path: Path, passphrase: str) -> bytes:
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives import serialization
+
+    pem_bytes = key_path.read_bytes()
+    passphrase_bytes = passphrase.encode("utf-8") if passphrase else None
+    key = serialization.load_pem_private_key(
+        pem_bytes,
+        password=passphrase_bytes,
+        backend=default_backend(),
+    )
+    return key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
 def _default_snow_loader_role() -> str:
     return (env_text("SNOW_LOADER_ROLE") or "SAAS_INGEST_LOADER_ROLE").upper()
 
@@ -113,6 +230,15 @@ def _default_aws_region() -> str:
     return env_text("AWS_REGION") or env_text("AWS_DEFAULT_REGION") or "ap-southeast-2"
 
 
+def _default_load_mode() -> str:
+    mode = (env_text("INGESTION_LOAD_MODE") or "copy_into").lower()
+    if mode not in VALID_LOAD_MODES:
+        raise RuntimeError(
+            f"INGESTION_LOAD_MODE must be one of {', '.join(VALID_LOAD_MODES)}; received {mode!r}"
+        )
+    return mode
+
+
 @dataclass(frozen=True)
 class Settings:
     snow_account: str = field(default_factory=lambda: env_text("SNOW_ACCOUNT"))
@@ -122,12 +248,34 @@ class Settings:
     snow_loader_role: str = field(default_factory=_default_snow_loader_role)
     snow_loader_user: str = field(default_factory=_default_snow_loader_user)
     snow_loader_password: str = field(default_factory=lambda: env_text("SNOW_LOADER_PASSWORD"))
+    snow_loader_private_key_path: Path | None = field(
+        default_factory=lambda: _resolve_optional_path(env_text("SNOW_LOADER_PRIVATE_KEY_PATH"))
+    )
+    snow_loader_private_key_passphrase: str = field(
+        default_factory=lambda: env_text("SNOW_LOADER_PRIVATE_KEY_PASSPHRASE")
+    )
     snow_login_timeout: int = field(default_factory=_default_snow_login_timeout)
     snow_sslmode: str = field(default_factory=lambda: env_text("SNOW_SSLMODE"))
+    snow_stage_name: str = field(
+        default_factory=lambda: (env_text("SNOW_STAGE_NAME") or "S3_SOURCE_STAGE").upper()
+    )
+    snow_file_format_name: str = field(
+        default_factory=lambda: (env_text("SNOW_FILE_FORMAT_NAME") or "NDJSON_SOURCE_FMT").upper()
+    )
+    default_load_mode: str = field(default_factory=_default_load_mode)
+    copy_force_dev_override: bool = field(
+        default_factory=lambda: env_bool("SNOW_COPY_FORCE_DEV_OVERRIDE", False)
+    )
     s3_bucket: str = field(default_factory=lambda: env_text("S3_BUCKET"))
-    s3_source_prefix: str = field(default_factory=lambda: normalized_prefix(env_text("S3_SOURCE_PREFIX", "source")))
-    s3_manifest_prefix: str = field(default_factory=lambda: normalized_prefix(env_text("S3_MANIFEST_PREFIX", "manifests")))
-    s3_manifest_suffix: str = field(default_factory=lambda: env_text("S3_MANIFEST_SUFFIX", ".json").lower())
+    s3_source_prefix: str = field(
+        default_factory=lambda: normalized_prefix(env_text("S3_SOURCE_PREFIX", "source"))
+    )
+    s3_manifest_prefix: str = field(
+        default_factory=lambda: normalized_prefix(env_text("S3_MANIFEST_PREFIX", "manifests"))
+    )
+    s3_manifest_suffix: str = field(
+        default_factory=lambda: env_text("S3_MANIFEST_SUFFIX", ".json").lower()
+    )
     aws_region: str = field(default_factory=_default_aws_region)
     aws_profile: str = field(default_factory=lambda: env_text("AWS_PROFILE"))
     log_level: str = field(default_factory=lambda: env_text("LOG_LEVEL", "INFO").upper())
@@ -139,26 +287,42 @@ class Settings:
         )
     )
 
+    @property
+    def s3_stage_url(self) -> str:
+        return f"s3://{self.s3_bucket}/{self.s3_source_prefix}"
+
     def validate_snowflake(self) -> None:
         missing = [
-                    name
-                    for name, val in (
-                        ("SNOW_ACCOUNT", self.snow_account),
-                        ("SNOW_WAREHOUSE", self.snow_warehouse),
-                        ("SNOW_DATABASE", self.snow_database),
-                        ("SNOW_LOADER_ROLE", self.snow_loader_role),
-                        ("SNOW_LOADER_USER", self.snow_loader_user),
-                        ("SNOW_LOADER_PASSWORD", self.snow_loader_password),
-                    )
-                    if not val
-                ]
+            name
+            for name, val in (
+                ("SNOW_ACCOUNT", self.snow_account),
+                ("SNOW_WAREHOUSE", self.snow_warehouse),
+                ("SNOW_DATABASE", self.snow_database),
+                ("SNOW_LOADER_ROLE", self.snow_loader_role),
+                ("SNOW_LOADER_USER", self.snow_loader_user),
+            )
+            if not val
+        ]
+        if not self.snow_loader_password and self.snow_loader_private_key_path is None:
+            missing.append("SNOW_LOADER_PASSWORD (or SNOW_LOADER_PRIVATE_KEY_PATH)")
         if missing:
             raise RuntimeError(
-                "Missing required .env setting(s): "
+                "Missing required .env.airflow / environment setting(s): "
                 + ", ".join(missing)
-                + ". Runtime ingestion uses SNOW_LOADER_ROLE / SNOW_LOADER_PASSWORD; "
-                "SNOW_USER / SNOW_PASSWORD are not used here."
+                + ". Runtime ingestion uses SNOW_LOADER_USER / SNOW_LOADER_ROLE / "
+                "(SNOW_LOADER_PASSWORD or SNOW_LOADER_PRIVATE_KEY_PATH); "
+                ".env.admin credentials are never used here."
             )
+        if (
+            self.snow_loader_private_key_path is not None
+            and not self.snow_loader_private_key_path.is_file()
+        ):
+            raise RuntimeError(
+                f"SNOW_LOADER_PRIVATE_KEY_PATH does not exist: {self.snow_loader_private_key_path}"
+            )
+        _validate_identifier("SNOW_DATABASE", self.snow_database)
+        _validate_identifier("SNOW_STAGE_NAME", self.snow_stage_name)
+        _validate_identifier("SNOW_FILE_FORMAT_NAME", self.snow_file_format_name)
         if self.snow_login_timeout < 1:
             raise RuntimeError("SNOW_LOGIN_TIMEOUT must be a positive integer")
         if self.snow_sslmode and self.snow_sslmode.lower() == "disable":
@@ -166,7 +330,7 @@ class Settings:
 
     def validate_s3(self) -> None:
         if not self.s3_bucket:
-            raise RuntimeError("Missing required .env setting: S3_BUCKET")
+            raise RuntimeError("Missing required .env.airflow / environment setting: S3_BUCKET")
         if not self.s3_manifest_suffix.startswith("."):
             raise RuntimeError("S3_MANIFEST_SUFFIX must start with '.', for example .json")
         if not self.supported_manifest_versions:
@@ -204,11 +368,19 @@ class ManifestContractViolation(Exception):
 
 
 class FileIntegrityError(Exception):
-    """Downloaded object does not match the manifest contract."""
+    """Source object does not match the manifest contract."""
 
 
 class SchemaContractError(Exception):
-    """Actual Snowflake schema does not satisfy the documented contract."""
+    """Actual Snowflake schema/stage does not satisfy the documented contract."""
+
+
+class CopyZeroFilesProcessedError(Exception):
+    """External-stage COPY INTO skipped the file (0 files processed, likely load history)."""
+
+
+class FastPathDataError(Exception):
+    """Recoverable data/contract failure on COPY INTO fast path; triggers exact Python fallback."""
 
 
 @dataclass
@@ -217,6 +389,8 @@ class FileResult:
     valid_records: int = 0
     rejected_records: int = 0
     source_object_key: str = ""
+    load_path: str = "python"  # copy_into, python, python_fallback, or skipped
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -226,6 +400,8 @@ class RunStats:
     files_loaded: int = 0
     files_skipped: int = 0
     files_failed: int = 0
+    files_fast_path: int = 0
+    files_fallback: int = 0
     valid_records: int = 0
     rejected_records: int = 0
     errors: list[str] = field(default_factory=list)
@@ -242,8 +418,26 @@ class BatchReconciliationResult:
 
 
 # ---------------------------------------------------------------------------
-# AWS / Snowflake connections and transactions
+# AWS / Snowflake connections, SQL helpers, and transactions
 # ---------------------------------------------------------------------------
+
+
+def _sql_string_literal(value: str) -> str:
+    """Return a safely escaped Snowflake SQL single-quoted literal."""
+    if "\x00" in value:
+        raise ValueError("SQL string literal cannot contain NUL byte (U+0000)")
+    escaped = value.replace("\\", "\\\\").replace("'", "''")
+    return f"'{escaped}'"
+
+
+def _sql_nullable_string_literal(value: str | None) -> str:
+    if value is None:
+        return "NULL"
+    return _sql_string_literal(value)
+
+
+def _format_timings(timings: dict[str, float]) -> str:
+    return " ".join(f"{name}={seconds:.3f}s" for name, seconds in timings.items())
 
 
 def create_s3_client():
@@ -267,7 +461,6 @@ def create_snowflake_connection() -> SnowflakeConnection:
     conn_kwargs: dict[str, Any] = {
         "account": SETTINGS.snow_account,
         "user": SETTINGS.snow_loader_user,
-        "password": SETTINGS.snow_loader_password,
         "role": SETTINGS.snow_loader_role,
         "warehouse": SETTINGS.snow_warehouse,
         "database": SETTINGS.snow_database,
@@ -276,6 +469,14 @@ def create_snowflake_connection() -> SnowflakeConnection:
         "enable_server_session_keep_alive_auto_detection": False,
         "application": "s3_snowflake_ingestion",
     }
+
+    if SETTINGS.snow_loader_private_key_path is not None:
+        conn_kwargs["private_key"] = _load_private_key_der(
+            SETTINGS.snow_loader_private_key_path,
+            SETTINGS.snow_loader_private_key_passphrase,
+        )
+    else:
+        conn_kwargs["password"] = SETTINGS.snow_loader_password
 
     if SETTINGS.snow_port:
         try:
@@ -291,6 +492,13 @@ def create_snowflake_connection() -> SnowflakeConnection:
             )
 
     return snowflake.connector.connect(**conn_kwargs)
+
+
+def configure_lock_timeout(conn: SnowflakeConnection) -> None:
+    audit_row_lock_timeout_ms = required_positive_env_int("AUDIT_ROW_LOCK_TIMEOUT_MS")
+    lock_timeout_seconds = max(1, math.ceil(audit_row_lock_timeout_ms / 1000))
+    with conn.cursor() as cur:
+        cur.execute(f"ALTER SESSION SET LOCK_TIMEOUT = {lock_timeout_seconds}")
 
 
 @contextmanager
@@ -322,8 +530,58 @@ def is_snowflake_lock_timeout(exc: BaseException) -> bool:
     return "lock" in msg and ("timeout" in msg or "timed out" in msg or "lock_timeout" in msg)
 
 
+def is_snowflake_copy_data_error(exc: BaseException) -> bool:
+    """Return True ONLY for Snowflake file/record parsing or data errors during COPY INTO.
+
+    Infrastructure, IAM/storage integration, stage, privilege, and lock errors MUST
+    return False so they propagate to the standard Airflow exit-code classifier.
+    """
+    if not isinstance(exc, sf_errors.Error):
+        return False
+    if is_snowflake_lock_timeout(exc):
+        return False
+
+    errno = getattr(exc, "errno", None)
+    if errno in SNOWFLAKE_COPY_DATA_ERRNOS:
+        return True
+
+    if not isinstance(exc, (sf_errors.ProgrammingError, sf_errors.DataError)):
+        return False
+
+    msg = str(exc).lower()
+    infra_markers = (
+        "access denied",
+        "storage integration",
+        "not authorized",
+        "insufficient privileges",
+        "does not exist",
+        "permission",
+        "invalid credentials",
+        "assume role",
+        "assumerole",
+        "warehouse",
+        "network",
+        "connection",
+        "timeout",
+        "timed out",
+    )
+    if any(marker in msg for marker in infra_markers):
+        return False
+
+    data_markers = (
+        "error parsing json",
+        "invalid utf8",
+        "invalid utf-8",
+        "max lob size",
+        "exceeded max",
+        "end of record reached",
+        "null result in a non-nullable column",
+    )
+    return any(marker in msg for marker in data_markers)
+
+
 # ---------------------------------------------------------------------------
-# Snowflake schema inspection (read-only; no DDL)
+# Snowflake schema & stage inspection (read-only; no DDL)
 # ---------------------------------------------------------------------------
 
 
@@ -432,6 +690,60 @@ def validate_core_schema(
     return raw_cols, audit_cols, reject_mapping
 
 
+def validate_stage_contract(conn: SnowflakeConnection) -> None:
+    """Verify the external stage and NDJSON file format exist and match S3 config."""
+    db = SETTINGS.snow_database
+    stage = SETTINGS.snow_stage_name
+    fmt = SETTINGS.snow_file_format_name
+    expected_url = SETTINGS.s3_stage_url
+
+    with conn.cursor() as cur:
+        cur.execute(f"SHOW FILE FORMATS LIKE '{fmt}' IN SCHEMA {db}.RAW")
+        col_names = [c[0].lower() for c in (cur.description or [])]
+        fmt_rows = [
+            dict(zip(col_names, row))
+            for row in cur.fetchall()
+            if str(dict(zip(col_names, row)).get("name", "")).upper() == fmt
+        ]
+        if not fmt_rows:
+            raise SchemaContractError(
+                f"Required file format {db}.RAW.{fmt} is missing or not visible to role "
+                f"{SETTINGS.snow_loader_role}. Run pre_infra_setup.py first."
+            )
+        if str(fmt_rows[0].get("type", "")).upper() != "JSON":
+            raise SchemaContractError(
+                f"File format {db}.RAW.{fmt} must be TYPE=JSON; found {fmt_rows[0].get('type')!r}."
+            )
+
+        cur.execute(f"SHOW STAGES LIKE '{stage}' IN SCHEMA {db}.RAW")
+        col_names = [c[0].lower() for c in (cur.description or [])]
+        stage_rows = [
+            dict(zip(col_names, row))
+            for row in cur.fetchall()
+            if str(dict(zip(col_names, row)).get("name", "")).upper() == stage
+        ]
+        if not stage_rows:
+            raise SchemaContractError(
+                f"Required external stage {db}.RAW.{stage} is missing or not visible to role "
+                f"{SETTINGS.snow_loader_role}. Run pre_infra_setup.py first."
+            )
+        stage_meta = stage_rows[0]
+        if str(stage_meta.get("type", "")).upper() != "EXTERNAL":
+            raise SchemaContractError(
+                f"Stage {db}.RAW.{stage} must be EXTERNAL; found {stage_meta.get('type')!r}."
+            )
+        actual_url = str(stage_meta.get("url", "")).strip()
+        if actual_url and actual_url != expected_url:
+            raise SchemaContractError(
+                f"Stage {db}.RAW.{stage} URL {actual_url!r} does not match expected {expected_url!r}."
+            )
+
+    logger.info(
+        "Snowflake external stage %s.RAW.%s (%s) and file format %s.RAW.%s verified (read-only).",
+        db, stage, expected_url, db, fmt,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Manifest discovery and validation
 # ---------------------------------------------------------------------------
@@ -511,8 +823,10 @@ def validate_manifest(document: Any, manifest_key: str) -> dict[str, Any]:
                 f"Manifest {manifest_key}: file_key {file_key!r} must be a relative S3 key under "
                 f"{SETTINGS.s3_source_prefix!r}"
             )
-        if not file_key.lower().endswith(".ndjson"):
-            raise ManifestError(f"Manifest {manifest_key}: source file must have .ndjson extension: {file_key}")
+        if not (file_key.lower().endswith(".ndjson") or file_key.lower().endswith(".ndjson.gz")):
+            raise ManifestError(
+                f"Manifest {manifest_key}: source file must have .ndjson or .ndjson.gz extension: {file_key}"
+            )
         if file_key in seen_keys:
             raise ManifestError(f"Manifest {manifest_key}: duplicate file_key {file_key!r}")
         seen_keys.add(file_key)
@@ -521,6 +835,7 @@ def validate_manifest(document: Any, manifest_key: str) -> dict[str, Any]:
         size_bytes = entry.get("size_bytes")
         sha256 = entry.get("sha256")
         version_id = entry.get("version_id")
+        etag = entry.get("etag")
         if (
             isinstance(record_count, bool)
             or not isinstance(record_count, int)
@@ -551,16 +866,21 @@ def validate_manifest(document: Any, manifest_key: str) -> dict[str, Any]:
             raise ManifestError(
                 f"Manifest {manifest_key}: files[{index}].version_id must be omitted or a non-empty string"
             )
+        if etag is not None and (not isinstance(etag, str) or not etag.strip().strip('"')):
+            raise ManifestError(
+                f"Manifest {manifest_key}: files[{index}].etag must be omitted or a non-empty string"
+            )
 
-        validated_files.append(
-            {
-                "file_key": file_key,
-                "version_id": version_id,
-                "record_count": record_count,
-                "size_bytes": size_bytes,
-                "sha256": sha256.lower(),
-            }
-        )
+        validated_entry: dict[str, Any] = {
+            "file_key": file_key,
+            "version_id": version_id,
+            "record_count": record_count,
+            "size_bytes": size_bytes,
+            "sha256": sha256.lower(),
+        }
+        if etag is not None:
+            validated_entry["etag"] = etag.strip().strip('"')
+        validated_files.append(validated_entry)
 
     return {
         "batch_id": batch_id,
@@ -677,6 +997,53 @@ def register_pending(
             return cur.rowcount == 1
 
 
+def claim_audit_row_in_tx(
+    conn: SnowflakeConnection,
+    manifest: dict[str, Any],
+    entry: dict[str, Any],
+    expected_audit_id: int,
+    retry_attempt: bool,
+) -> tuple[bool, int]:
+    """Acquire DML lock on OPS.INGESTION_AUDIT inside an open transaction.
+
+    Returns (claimed, audit_id). If claimed is False, another worker already committed LOADED.
+    """
+    file_key = entry["file_key"]
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE OPS.INGESTION_AUDIT
+            SET ATTEMPT_COUNT = ATTEMPT_COUNT + %s,
+                LAST_ATTEMPT_AT = CURRENT_TIMESTAMP(),
+                STATUS = 'PENDING',
+                ERROR_MESSAGE = NULL
+            WHERE SOURCE_BUCKET = %s
+              AND SOURCE_OBJECT_KEY = %s
+              AND STATUS IN ('PENDING', 'FAILED')
+            """,
+            (1 if retry_attempt else 0, SETTINGS.s3_bucket, file_key),
+        )
+        claimed_rows = cur.rowcount
+
+    locked_row = fetch_audit_row(conn, file_key)
+    if not locked_row:
+        raise RuntimeError(f"Audit row disappeared before processing: {file_key}")
+    compare_manifest_metadata(locked_row, manifest, entry)
+
+    locked_audit_id, status = int(locked_row[0]), locked_row[1]
+    if claimed_rows == 0:
+        if status == "LOADED":
+            return False, locked_audit_id
+        raise RuntimeError(f"Locked audit status {status!r} cannot be processed for {file_key}")
+
+    if locked_audit_id != expected_audit_id:
+        raise RuntimeError(
+            f"Audit ID changed unexpectedly for {file_key}: "
+            f"expected={expected_audit_id}, locked={locked_audit_id}"
+        )
+    return True, locked_audit_id
+
+
 def mark_audit_failed(
     conn: SnowflakeConnection,
     file_key: str,
@@ -752,8 +1119,271 @@ def update_audit_loaded(
 
 
 # ---------------------------------------------------------------------------
-# S3 object download and integrity verification
+# Fast path: HeadObject verification, external-stage COPY INTO, assertions
 # ---------------------------------------------------------------------------
+
+
+def head_verify(s3, entry: dict[str, Any]) -> None:
+    """Verify latest S3 object metadata before external-stage COPY INTO (no download).
+
+    Snowflake external-stage COPY INTO always reads the latest S3 object version.
+    If the manifest pins a VersionId that no longer matches the latest version,
+    raise FastPathDataError so the Python path downloads the exact pinned VersionId.
+    """
+    file_key = entry["file_key"]
+    head = s3.head_object(Bucket=SETTINGS.s3_bucket, Key=file_key)
+
+    expected_version = entry.get("version_id")
+    if expected_version is not None:
+        latest_version = head.get("VersionId")
+        if latest_version != expected_version:
+            raise FastPathDataError(
+                f"Latest S3 VersionId ({latest_version!r}) differs from manifest pinned "
+                f"version_id ({expected_version!r}) for {file_key}; external-stage COPY INTO "
+                "cannot pin historical versions"
+            )
+
+    actual_size = int(head["ContentLength"])
+    if actual_size != entry["size_bytes"]:
+        raise FileIntegrityError(
+            f"HeadObject size mismatch for {file_key}: "
+            f"manifest={entry['size_bytes']}, s3={actual_size}"
+        )
+
+    expected_etag = entry.get("etag")
+    if expected_etag is not None:
+        actual_etag = str(head.get("ETag", "")).strip().strip('"')
+        if actual_etag.lower() != expected_etag.lower():
+            raise FileIntegrityError(
+                f"HeadObject ETag mismatch for {file_key}: "
+                f"manifest={expected_etag!r}, s3={actual_etag!r}"
+            )
+
+
+def stage_relative_file_key(file_key: str) -> str:
+    prefix = SETTINGS.s3_source_prefix
+    if prefix and not file_key.startswith(prefix):
+        raise ManifestError(
+            f"file_key {file_key!r} is outside configured S3_SOURCE_PREFIX {prefix!r}"
+        )
+    rel_key = file_key[len(prefix):] if prefix else file_key
+    if not rel_key or rel_key.startswith("/"):
+        raise ManifestError(f"Derived invalid stage-relative key {rel_key!r} from {file_key!r}")
+    return rel_key
+
+
+def copy_from_external_stage(
+    conn: SnowflakeConnection,
+    audit_id: int,
+    manifest: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    force_copy: bool = False,
+) -> int:
+    """Execute direct S3 external-stage COPY INTO RAW.RAW_EVENTS inside an open transaction."""
+    rel_key = stage_relative_file_key(entry["file_key"])
+    db = SETTINGS.snow_database
+    stage_fqn = f"@{db}.RAW.{SETTINGS.snow_stage_name}"
+    fmt_fqn = f"{db}.RAW.{SETTINGS.snow_file_format_name}"
+    force_clause = "FORCE = TRUE" if force_copy else ""
+
+    copy_sql = f"""
+        COPY INTO RAW.RAW_EVENTS (
+            INGESTION_AUDIT_ID,
+            BATCH_ID,
+            SOURCE_BUCKET,
+            SOURCE_OBJECT_KEY,
+            SOURCE_VERSION_ID,
+            SOURCE_SHA256,
+            SOURCE_ROW_NUMBER,
+            PAYLOAD,
+            INGESTED_AT
+        )
+        FROM (
+            SELECT
+                {audit_id}::NUMBER(38, 0),
+                {_sql_string_literal(manifest["batch_id"])}::VARCHAR,
+                {_sql_string_literal(SETTINGS.s3_bucket)}::VARCHAR,
+                {_sql_string_literal(entry["file_key"])}::VARCHAR,
+                {_sql_nullable_string_literal(entry.get("version_id"))}::VARCHAR,
+                {_sql_string_literal(entry["sha256"])}::VARCHAR,
+                METADATA$FILE_ROW_NUMBER::NUMBER(38, 0),
+                $1::VARIANT,
+                CURRENT_TIMESTAMP()
+            FROM {stage_fqn}
+        )
+        FILES = ({_sql_string_literal(rel_key)})
+        FILE_FORMAT = (FORMAT_NAME = '{fmt_fqn}')
+        ON_ERROR = ABORT_STATEMENT
+        {force_clause}
+    """
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(copy_sql)
+            cols = [c[0].lower() for c in (cur.description or [])]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    except sf_errors.Error as exc:
+        if is_snowflake_copy_data_error(exc):
+            raise FastPathDataError(
+                f"COPY INTO data error (errno={getattr(exc, 'errno', None)}): {exc}"
+            ) from exc
+        raise
+
+    if not rows:
+        raise CopyZeroFilesProcessedError(
+            f"COPY INTO returned no status rows for {entry['file_key']}."
+        )
+
+    # Snowflake returns a single 1-column row ('Copy executed with 0 files processed.',)
+    # when load history skips a file without FORCE=TRUE.
+    first_status = str(rows[0].get("status", "")).strip()
+    if len(rows) == 1 and "0 files processed" in first_status.lower():
+        raise CopyZeroFilesProcessedError(
+            f"COPY INTO processed 0 files for {entry['file_key']} ({first_status}). "
+            "File is likely present in Snowflake's 64-day load history; use --force-copy "
+            "only in dev after intentional table resets."
+        )
+
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"COPY INTO returned {len(rows)} file status rows for single file {entry['file_key']}."
+        )
+
+    row = rows[0]
+    status = str(row.get("status", "")).upper()
+    rows_parsed = int(row.get("rows_parsed") or 0)
+    rows_loaded = int(row.get("rows_loaded") or 0)
+    errors_seen = int(row.get("errors_seen") or 0)
+
+    if status != "LOADED" or errors_seen > 0 or rows_loaded != rows_parsed:
+        raise FastPathDataError(
+            f"COPY INTO did not cleanly load {entry['file_key']}: "
+            f"status={status!r}, rows_parsed={rows_parsed}, "
+            f"rows_loaded={rows_loaded}, errors_seen={errors_seen}"
+        )
+
+    return rows_loaded
+
+
+def assert_fast_path_contract(
+    conn: SnowflakeConnection,
+    audit_id: int,
+    file_key: str,
+    expected_record_count: int,
+    rows_loaded: int,
+) -> None:
+    """Enforce exact Bronze contract inside the same transaction before COMMIT."""
+    if rows_loaded != expected_record_count:
+        raise FastPathDataError(
+            f"COPY INTO rows_loaded={rows_loaded} does not match manifest "
+            f"record_count={expected_record_count} for {file_key}"
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) AS bronze_count,
+                COUNT_IF(PAYLOAD IS NULL OR NOT IS_OBJECT(PAYLOAD)) AS non_object_count,
+                COUNT_IF(
+                    CONTAINS(TO_JSON(PAYLOAD), %s)
+                    OR CONTAINS(TO_JSON(PAYLOAD), %s)
+                ) AS nul_char_count
+            FROM RAW.RAW_EVENTS
+            WHERE INGESTION_AUDIT_ID = %s
+            """,
+            (r"\u0000", "\x00", audit_id),
+        )
+        bronze_count, non_object_count, nul_char_count = (int(v) for v in cur.fetchone())
+
+    if bronze_count != expected_record_count:
+        raise FastPathDataError(
+            f"Bronze read-back count={bronze_count} does not match manifest "
+            f"record_count={expected_record_count} for {file_key}"
+        )
+    if non_object_count > 0:
+        raise FastPathDataError(
+            f"Found {non_object_count} non-object JSON root payload(s) in {file_key}"
+        )
+    if nul_char_count > 0:
+        raise FastPathDataError(
+            f"Found {nul_char_count} payload(s) containing U+0000 in {file_key}"
+        )
+
+
+def _run_copy_into_fast_path(
+    conn: SnowflakeConnection,
+    s3,
+    manifest: dict[str, Any],
+    entry: dict[str, Any],
+    audit_id: int,
+    retry_attempt: bool,
+    audit_cols: dict[str, Any],
+    *,
+    force_copy: bool = False,
+) -> FileResult:
+    file_key = entry["file_key"]
+    timings: dict[str, float] = {}
+    t_total = time.perf_counter()
+
+    t0 = time.perf_counter()
+    head_verify(s3, entry)
+    timings["head_s"] = time.perf_counter() - t0
+
+    # Zero-record files are trivial and avoid Snowflake 0-byte COPY edge cases.
+    if entry["record_count"] == 0:
+        raise FastPathDataError(
+            f"Zero expected records for {file_key}; routing to Python validation path"
+        )
+
+    configure_lock_timeout(conn)
+
+    with sf_transaction(conn):
+        claimed, _ = claim_audit_row_in_tx(conn, manifest, entry, audit_id, retry_attempt)
+        if not claimed:
+            logger.info("SKIP after lock: another worker completed %s", file_key)
+            timings["total_s"] = time.perf_counter() - t_total
+            return FileResult(
+                "SKIPPED", source_object_key=file_key, load_path="skipped", timings=timings
+            )
+
+        t0 = time.perf_counter()
+        rows_loaded = copy_from_external_stage(
+            conn, audit_id, manifest, entry, force_copy=force_copy
+        )
+        timings["copy_s"] = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        assert_fast_path_contract(conn, audit_id, file_key, entry["record_count"], rows_loaded)
+        timings["assert_s"] = time.perf_counter() - t0
+
+        update_audit_loaded(conn, audit_id, rows_loaded, 0, rows_loaded, audit_cols)
+
+    timings["total_s"] = time.perf_counter() - t_total
+    logger.info(
+        "LOADED [copy_into]: %s | valid=%s | rejected=0 | total=%s | %s",
+        file_key, rows_loaded, rows_loaded, _format_timings(timings),
+    )
+    return FileResult(
+        "LOADED",
+        valid_records=rows_loaded,
+        rejected_records=0,
+        source_object_key=file_key,
+        load_path="copy_into",
+        timings=timings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exact Python path: S3 download, strict validation, @~ PUT + COPY
+# ---------------------------------------------------------------------------
+
+
+def _open_ndjson_binary(source_path: Path, is_gzip: bool):
+    if is_gzip:
+        return gzip.open(source_path, "rb")
+    return source_path.open("rb")
 
 
 def download_and_verify(s3, entry: dict[str, Any], destination: Path) -> int:
@@ -775,15 +1405,25 @@ def download_and_verify(s3, entry: dict[str, Any], destination: Path) -> int:
         Config=transfer_config,
     )
 
+    is_gzip = entry["file_key"].lower().endswith(".gz")
     digest = hashlib.sha256()
     actual_size = 0
     actual_records = 0
-    with destination.open("rb") as source:
-        for line in source:
-            actual_size += len(line)
-            digest.update(line)
-            if line.strip():
-                actual_records += 1
+
+    with destination.open("rb") as raw_source:
+        if is_gzip:
+            while True:
+                chunk = raw_source.read(1024 * 1024)
+                if not chunk:
+                    break
+                actual_size += len(chunk)
+                digest.update(chunk)
+        else:
+            for line in raw_source:
+                actual_size += len(line)
+                digest.update(line)
+                if line.strip():
+                    actual_records += 1
 
     if actual_size != entry["size_bytes"]:
         raise FileIntegrityError(
@@ -794,17 +1434,22 @@ def download_and_verify(s3, entry: dict[str, Any], destination: Path) -> int:
         raise FileIntegrityError(
             f"SHA-256 mismatch for {entry['file_key']}: manifest={entry['sha256']}, downloaded={actual_sha}"
         )
+
+    if is_gzip:
+        try:
+            with gzip.open(destination, "rb") as gz_source:
+                for line in gz_source:
+                    if line.strip():
+                        actual_records += 1
+        except (OSError, EOFError) as exc:
+            raise FileIntegrityError(f"Corrupt gzip stream for {entry['file_key']}: {exc}") from exc
+
     if actual_records != entry["record_count"]:
         raise FileIntegrityError(
             f"Record-count mismatch for {entry['file_key']}: "
             f"manifest={entry['record_count']}, downloaded={actual_records}"
         )
     return actual_records
-
-
-# ---------------------------------------------------------------------------
-# Strict JSON / Snowflake VARIANT compatibility validation
-# ---------------------------------------------------------------------------
 
 
 def validate_variant_value(value: Any) -> None:
@@ -888,6 +1533,7 @@ def validate_and_spool_records(
     source_key = entry["file_key"]
     source_version_id = entry.get("version_id") or ""
     source_sha256 = entry["sha256"]
+    is_gzip = source_key.lower().endswith(".gz")
 
     with (
         valid_spool_path.open("w", encoding="utf-8", newline="") as valid_file,
@@ -910,7 +1556,7 @@ def validate_and_spool_records(
             lineterminator="\n",
         )
 
-        with source_path.open("rb") as source:
+        with _open_ndjson_binary(source_path, is_gzip) as source:
             for line_number, raw_bytes in enumerate(source, start=1):
                 if not raw_bytes.strip():
                     continue
@@ -971,7 +1617,7 @@ def validate_and_spool_records(
 
 
 # ---------------------------------------------------------------------------
-# Snowflake user-stage (@~) upload, bulk COPY, and cleanup
+# Snowflake user-stage (@~) upload, bulk COPY, and cleanup (Python path)
 # ---------------------------------------------------------------------------
 
 CSV_COPY_FILE_FORMAT = """
@@ -1065,44 +1711,22 @@ def copy_reject_records(conn: SnowflakeConnection, stage_subpath: str) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Atomic file processing and reconciliation
-# ---------------------------------------------------------------------------
-
-
-def process_file(
+def _run_python_load_path(
     conn: SnowflakeConnection,
     s3,
     manifest: dict[str, Any],
     entry: dict[str, Any],
+    audit_id: int,
+    retry_attempt: bool,
     audit_cols: dict[str, Any],
+    *,
+    is_fallback: bool = False,
 ) -> FileResult:
     file_key = entry["file_key"]
-    preflight_row = fetch_audit_row(conn, file_key)
+    load_path = "python_fallback" if is_fallback else "python"
+    timings: dict[str, float] = {}
+    t_total = time.perf_counter()
 
-    if preflight_row:
-        compare_manifest_metadata(preflight_row, manifest, entry)
-        if preflight_row[1] == "LOADED":
-            logger.info("SKIP: already LOADED with matching manifest metadata: %s", file_key)
-            return FileResult("SKIPPED", source_object_key=file_key)
-        if preflight_row[1] not in ("PENDING", "FAILED"):
-            raise RuntimeError(f"Unexpected audit status {preflight_row[1]!r} for {file_key}")
-
-    # Durable registration is committed before download/validation and before
-    # the atomic load transaction.
-    inserted_audit_row = False
-    if not preflight_row:
-        inserted_audit_row = register_pending(conn, manifest, entry)
-        preflight_row = fetch_audit_row(conn, file_key)
-        if not preflight_row:
-            raise RuntimeError(f"Audit row missing immediately after registration for {file_key}")
-        compare_manifest_metadata(preflight_row, manifest, entry)
-        if preflight_row[1] == "LOADED":
-            logger.info("SKIP: another worker completed %s during registration", file_key)
-            return FileResult("SKIPPED", source_object_key=file_key)
-
-    audit_id = int(preflight_row[0])
-    retry_attempt = not inserted_audit_row
     stage_root = f"s3_snowflake_ingest/{uuid.uuid4().hex}"
     valid_stage_subpath = f"{stage_root}/valid/"
     reject_stage_subpath = f"{stage_root}/rejects/"
@@ -1111,14 +1735,21 @@ def process_file(
     try:
         with tempfile.TemporaryDirectory(prefix="s3_snow_ingest_") as work_dir:
             work_path = Path(work_dir)
-            source_path = work_path / "source.ndjson"
+            suffix = ".ndjson.gz" if file_key.lower().endswith(".gz") else ".ndjson"
+            source_path = work_path / f"source{suffix}"
             valid_spool_path = work_path / "valid.csv"
             reject_spool_path = work_path / "rejects.csv"
 
+            t0 = time.perf_counter()
             download_and_verify(s3, entry, source_path)
+            timings["download_s"] = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
             total_count, valid_count, rejected_count = validate_and_spool_records(
                 source_path, valid_spool_path, reject_spool_path, audit_id, manifest, entry
             )
+            timings["validate_spool_s"] = time.perf_counter() - t0
+
             if total_count != entry["record_count"]:
                 raise FileIntegrityError(
                     f"Logical record count changed during validation for {file_key}: "
@@ -1131,53 +1762,25 @@ def process_file(
                 )
 
             # Stage files to @~ before opening the Snowflake transaction (PUT is non-transactional).
+            t0 = time.perf_counter()
             if valid_count > 0:
                 stage_spool_file(conn, valid_spool_path, valid_stage_subpath)
                 staged_any = True
             if rejected_count > 0:
                 stage_spool_file(conn, reject_spool_path, reject_stage_subpath)
                 staged_any = True
+            timings["put_s"] = time.perf_counter() - t0
 
-        # Configure Snowflake DML lock wait timeout (seconds) from AUDIT_ROW_LOCK_TIMEOUT_MS.
-        audit_row_lock_timeout_ms = required_positive_env_int("AUDIT_ROW_LOCK_TIMEOUT_MS")
-        lock_timeout_seconds = max(1, math.ceil(audit_row_lock_timeout_ms / 1000))
-        with conn.cursor() as cur:
-            cur.execute(f"ALTER SESSION SET LOCK_TIMEOUT = {lock_timeout_seconds}")
+        configure_lock_timeout(conn)
 
+        t0 = time.perf_counter()
         with sf_transaction(conn):
-            # Acquire DML lock on OPS.INGESTION_AUDIT before reading/loading (Snowflake has no SELECT FOR UPDATE).
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE OPS.INGESTION_AUDIT
-                    SET ATTEMPT_COUNT = ATTEMPT_COUNT + %s,
-                        LAST_ATTEMPT_AT = CURRENT_TIMESTAMP(),
-                        STATUS = 'PENDING',
-                        ERROR_MESSAGE = NULL
-                    WHERE SOURCE_BUCKET = %s
-                      AND SOURCE_OBJECT_KEY = %s
-                      AND STATUS IN ('PENDING', 'FAILED')
-                    """,
-                    (1 if retry_attempt else 0, SETTINGS.s3_bucket, file_key),
-                )
-                claimed_rows = cur.rowcount
-
-            locked_row = fetch_audit_row(conn, file_key)
-            if not locked_row:
-                raise RuntimeError(f"Audit row disappeared before processing: {file_key}")
-            compare_manifest_metadata(locked_row, manifest, entry)
-
-            locked_audit_id, status = int(locked_row[0]), locked_row[1]
-            if claimed_rows == 0:
-                if status == "LOADED":
-                    logger.info("SKIP after lock: another worker completed %s", file_key)
-                    return FileResult("SKIPPED", source_object_key=file_key)
-                raise RuntimeError(f"Locked audit status {status!r} cannot be processed for {file_key}")
-
-            if locked_audit_id != audit_id:
-                raise RuntimeError(
-                    f"Audit ID changed unexpectedly for {file_key}: "
-                    f"staged={audit_id}, locked={locked_audit_id}"
+            claimed, _ = claim_audit_row_in_tx(conn, manifest, entry, audit_id, retry_attempt)
+            if not claimed:
+                logger.info("SKIP after lock: another worker completed %s", file_key)
+                timings["total_s"] = time.perf_counter() - t_total
+                return FileResult(
+                    "SKIPPED", source_object_key=file_key, load_path="skipped", timings=timings
                 )
 
             if valid_count > 0:
@@ -1212,12 +1815,108 @@ def process_file(
             update_audit_loaded(
                 conn, audit_id, valid_count, rejected_count, total_count, audit_cols
             )
+        timings["tx_load_s"] = time.perf_counter() - t0
+        timings["total_s"] = time.perf_counter() - t_total
 
         logger.info(
-            "LOADED: %s | valid=%s | rejected=%s | total=%s",
-            file_key, valid_count, rejected_count, total_count,
+            "LOADED [%s]: %s | valid=%s | rejected=%s | total=%s | %s",
+            load_path, file_key, valid_count, rejected_count, total_count, _format_timings(timings),
         )
-        return FileResult("LOADED", valid_count, rejected_count, file_key)
+        return FileResult(
+            "LOADED",
+            valid_records=valid_count,
+            rejected_records=rejected_count,
+            source_object_key=file_key,
+            load_path=load_path,
+            timings=timings,
+        )
+    finally:
+        if staged_any:
+            cleanup_stage_prefix(conn, stage_root)
+
+
+# ---------------------------------------------------------------------------
+# Atomic file processing dispatcher and reconciliation
+# ---------------------------------------------------------------------------
+
+
+def process_file(
+    conn: SnowflakeConnection,
+    s3,
+    manifest: dict[str, Any],
+    entry: dict[str, Any],
+    audit_cols: dict[str, Any],
+    *,
+    load_mode: str = "copy_into",
+    force_copy: bool = False,
+) -> FileResult:
+    file_key = entry["file_key"]
+    preflight_row = fetch_audit_row(conn, file_key)
+
+    if preflight_row:
+        compare_manifest_metadata(preflight_row, manifest, entry)
+        if preflight_row[1] == "LOADED":
+            logger.info("SKIP: already LOADED with matching manifest metadata: %s", file_key)
+            return FileResult("SKIPPED", source_object_key=file_key, load_path="skipped")
+        if preflight_row[1] not in ("PENDING", "FAILED"):
+            raise RuntimeError(f"Unexpected audit status {preflight_row[1]!r} for {file_key}")
+
+    # Durable registration happens ONCE before either path so a handled fast-path
+    # fallback does not double-increment ATTEMPT_COUNT.
+    inserted_audit_row = False
+    if not preflight_row:
+        inserted_audit_row = register_pending(conn, manifest, entry)
+        preflight_row = fetch_audit_row(conn, file_key)
+        if not preflight_row:
+            raise RuntimeError(f"Audit row missing immediately after registration for {file_key}")
+        compare_manifest_metadata(preflight_row, manifest, entry)
+        if preflight_row[1] == "LOADED":
+            logger.info("SKIP: another worker completed %s during registration", file_key)
+            return FileResult("SKIPPED", source_object_key=file_key, load_path="skipped")
+
+    audit_id = int(preflight_row[0])
+    retry_attempt = not inserted_audit_row
+
+    try:
+        if load_mode == "copy_into":
+            try:
+                return _run_copy_into_fast_path(
+                    conn,
+                    s3,
+                    manifest,
+                    entry,
+                    audit_id,
+                    retry_attempt,
+                    audit_cols,
+                    force_copy=force_copy,
+                )
+            except FastPathDataError as exc:
+                logger.warning(
+                    "Fast-path COPY INTO rolled back for %s (%s); falling back to exact Python path.",
+                    file_key,
+                    exc,
+                )
+                return _run_python_load_path(
+                    conn,
+                    s3,
+                    manifest,
+                    entry,
+                    audit_id,
+                    retry_attempt,
+                    audit_cols,
+                    is_fallback=True,
+                )
+
+        return _run_python_load_path(
+            conn,
+            s3,
+            manifest,
+            entry,
+            audit_id,
+            retry_attempt,
+            audit_cols,
+            is_fallback=False,
+        )
 
     except ManifestContractViolation:
         raise
@@ -1239,7 +1938,7 @@ def process_file(
                         "SKIP after failed attempt: another worker committed LOADED for %s",
                         file_key,
                     )
-                    return FileResult("SKIPPED", source_object_key=file_key)
+                    return FileResult("SKIPPED", source_object_key=file_key, load_path="skipped")
                 logger.warning(
                     "Failure update affected zero rows for %s, but current audit status is %s; "
                     "retaining the original processing failure.",
@@ -1248,9 +1947,6 @@ def process_file(
         except Exception:
             logger.exception("Could not persist/reconcile FAILED state for %s", file_key)
         raise
-    finally:
-        if staged_any:
-            cleanup_stage_prefix(conn, stage_root)
 
 
 # ---------------------------------------------------------------------------
@@ -1359,7 +2055,17 @@ def reconcile_batch(
 
 def classify_airflow_exception(exc: BaseException) -> int:
     """Map known transient failures to 1, permanent contract failures to 2, else 3."""
-    if isinstance(exc, (ManifestError, ManifestContractViolation, FileIntegrityError, SchemaContractError)):
+    if isinstance(
+        exc,
+        (
+            ManifestError,
+            ManifestContractViolation,
+            FileIntegrityError,
+            SchemaContractError,
+            CopyZeroFilesProcessedError,
+            FastPathDataError,
+        ),
+    ):
         return 2
 
     if is_snowflake_lock_timeout(exc):
@@ -1412,7 +2118,7 @@ def classify_airflow_exception(exc: BaseException) -> int:
             return 1
         if code in {
             "AccessDenied", "NoSuchKey", "NoSuchBucket", "InvalidAccessKeyId",
-            "SignatureDoesNotMatch", "ExpiredToken",
+            "SignatureDoesNotMatch", "ExpiredToken", "403", "404",
         }:
             return 2
 
@@ -1543,6 +2249,8 @@ def validate_airflow_manifest_identity(
 def run_airflow_mode(args: argparse.Namespace) -> int:
     """Process exactly one manifest; Airflow owns OPS.RUN_LOG and terminal run state."""
     conn: SnowflakeConnection | None = None
+    load_mode: str = args.load_mode
+    force_copy: bool = bool(args.force_copy or SETTINGS.copy_force_dev_override)
     try:
         SETTINGS.validate()
         batch_id, manifest_bucket, manifest_key = validate_airflow_manifest_identity(
@@ -1551,9 +2259,14 @@ def run_airflow_mode(args: argparse.Namespace) -> int:
         required_positive_env_int("AUDIT_ROW_LOCK_TIMEOUT_MS")
 
         logger.info(
-            "Starting Airflow-mode Snowflake ingestion for batch_id=%s manifest=s3://%s/%s",
-            batch_id, manifest_bucket, manifest_key,
+            "Starting Airflow-mode Snowflake ingestion for batch_id=%s manifest=s3://%s/%s load_mode=%s",
+            batch_id, manifest_bucket, manifest_key, load_mode,
         )
+        if force_copy and load_mode == "copy_into":
+            logger.warning(
+                "DEV OVERRIDE ACTIVE: external-stage COPY INTO will run with FORCE=TRUE."
+            )
+
         s3 = create_s3_client()
         manifest = read_manifest(s3, manifest_key)
         if manifest["batch_id"] != batch_id:
@@ -1565,19 +2278,35 @@ def run_airflow_mode(args: argparse.Namespace) -> int:
 
         conn = create_snowflake_connection()
         _, audit_cols, _ = validate_core_schema(conn)
+        if load_mode == "copy_into":
+            validate_stage_contract(conn)
 
         files_discovered = len(manifest["files"])
         files_loaded = 0
         files_skipped = 0
+        files_fast_path = 0
+        files_fallback = 0
         records_loaded_this_run = 0
         records_rejected_this_run = 0
 
         for entry in manifest["files"]:
-            result = process_file(conn, s3, manifest, entry, audit_cols)
+            result = process_file(
+                conn,
+                s3,
+                manifest,
+                entry,
+                audit_cols,
+                load_mode=load_mode,
+                force_copy=force_copy,
+            )
             if result.outcome == "LOADED":
                 files_loaded += 1
                 records_loaded_this_run += result.valid_records
                 records_rejected_this_run += result.rejected_records
+                if result.load_path == "copy_into":
+                    files_fast_path += 1
+                elif result.load_path == "python_fallback":
+                    files_fallback += 1
             elif result.outcome == "SKIPPED":
                 files_skipped += 1
             else:
@@ -1597,6 +2326,12 @@ def run_airflow_mode(args: argparse.Namespace) -> int:
                 f"reconciled={batch_totals.valid_records + batch_totals.rejected_records}, "
                 f"expected={expected_records_total}"
             )
+
+        logger.info(
+            "Airflow-mode batch complete: batch_id=%s load_mode=%s loaded=%s "
+            "(fast_path=%s fallback=%s) skipped=%s",
+            batch_id, load_mode, files_loaded, files_fast_path, files_fallback, files_skipped,
+        )
 
         summary = make_airflow_summary(
             manifest_summary,
@@ -1743,11 +2478,11 @@ class RunLog:
 
 
 # ---------------------------------------------------------------------------
-# Main run orchestration
+# Main run orchestration (standalone mode)
 # ---------------------------------------------------------------------------
 
 
-def main() -> int:
+def main(*, load_mode: str = "copy_into", force_copy: bool = False) -> int:
     stats = RunStats()
     conn: SnowflakeConnection | None = None
     run_log: RunLog | None = None
@@ -1755,7 +2490,15 @@ def main() -> int:
 
     try:
         SETTINGS.validate_snowflake()
-        logger.info("Starting manifest-driven S3 to Snowflake ingestion")
+        logger.info(
+            "Starting manifest-driven S3 to Snowflake ingestion (load_mode=%s)",
+            load_mode,
+        )
+        if force_copy and load_mode == "copy_into":
+            logger.warning(
+                "DEV OVERRIDE ACTIVE: external-stage COPY INTO will run with FORCE=TRUE."
+            )
+
         conn = create_snowflake_connection()
 
         run_log = RunLog(conn)
@@ -1768,6 +2511,9 @@ def main() -> int:
         _, audit_cols, _ = validate_core_schema(conn)
 
         SETTINGS.validate_s3()
+        if load_mode == "copy_into":
+            validate_stage_contract(conn)
+
         logger.info(
             "S3 bucket=%s region=%s source_prefix=%s manifest_prefix=%s manifest_suffix=%s",
             SETTINGS.s3_bucket, SETTINGS.aws_region, SETTINGS.s3_source_prefix,
@@ -1810,9 +2556,21 @@ def main() -> int:
             batch_file_failed = False
             for entry in manifest["files"]:
                 try:
-                    result = process_file(conn, s3, manifest, entry, audit_cols)
+                    result = process_file(
+                        conn,
+                        s3,
+                        manifest,
+                        entry,
+                        audit_cols,
+                        load_mode=load_mode,
+                        force_copy=force_copy,
+                    )
                     if result.outcome == "LOADED":
                         stats.files_loaded += 1
+                        if result.load_path == "copy_into":
+                            stats.files_fast_path += 1
+                        elif result.load_path == "python_fallback":
+                            stats.files_fallback += 1
                     else:
                         stats.files_skipped += 1
                 except ManifestContractViolation as exc:
@@ -1848,10 +2606,12 @@ def main() -> int:
             run_log.finish(overall_status, stats, summary_error)
 
         logger.info(
-            "Run %s | manifests=%s files_discovered=%s loaded=%s skipped=%s failed=%s "
+            "Run %s | load_mode=%s manifests=%s files_discovered=%s loaded=%s "
+            "(fast_path=%s fallback=%s) skipped=%s failed=%s "
             "reconciled_valid_records=%s reconciled_rejected_records=%s reconciliation=%s",
-            overall_status, stats.manifests_discovered, stats.files_discovered,
-            stats.files_loaded, stats.files_skipped, stats.files_failed,
+            overall_status, load_mode, stats.manifests_discovered, stats.files_discovered,
+            stats.files_loaded, stats.files_fast_path, stats.files_fallback,
+            stats.files_skipped, stats.files_failed,
             stats.valid_records, stats.rejected_records,
             "PASSED" if stats.reconciliation_passed else "FAILED",
         )
@@ -1884,6 +2644,17 @@ def cli_main() -> int:
         default="standalone",
         help="standalone discovers manifests and owns its RunLog; airflow processes one explicit manifest",
     )
+    parser.add_argument(
+        "--load-mode",
+        choices=VALID_LOAD_MODES,
+        default=SETTINGS.default_load_mode,
+        help="copy_into uses external-stage COPY INTO with exact Python fallback; python runs the legacy path",
+    )
+    parser.add_argument(
+        "--force-copy",
+        action="store_true",
+        help="Dev-only override: pass FORCE=TRUE to external-stage COPY INTO after table resets",
+    )
     parser.add_argument("--batch-id")
     parser.add_argument("--manifest-bucket")
     parser.add_argument("--manifest-key")
@@ -1891,7 +2662,10 @@ def cli_main() -> int:
 
     if args.execution_mode == "airflow":
         return run_airflow_mode(args)
-    return main()
+    return main(
+        load_mode=args.load_mode,
+        force_copy=bool(args.force_copy or SETTINGS.copy_force_dev_override),
+    )
 
 
 if __name__ == "__main__":

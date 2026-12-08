@@ -5,3 +5,5 @@ logs/
 .git
 *
 !requirements.txt
+.env.admin
+.env.airflow
