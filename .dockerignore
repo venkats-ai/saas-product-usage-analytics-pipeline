@@ -6,4 +6,4 @@ logs/
 *
 !requirements.txt
 .env.admin
-.env.airflow
+.env

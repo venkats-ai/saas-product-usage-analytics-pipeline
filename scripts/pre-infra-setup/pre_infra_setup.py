@@ -22,11 +22,11 @@ Stage authentication modes (SNOW_STAGE_AUTH_MODE):
 - integration (default / production target): uses STORAGE INTEGRATION + AWS IAM Role.
 - keys (dev fallback when cross-account sts:AssumeRole is blocked): skips STORAGE INTEGRATION
   and configures RAW.<SNOW_STAGE_NAME> with a dedicated read-only IAM user's credentials
-  stored in .env.admin only (never .env.airflow), then verifies secret redaction in QUERY_HISTORY.
+  stored in .env.admin only (never .env), then verifies secret redaction in QUERY_HISTORY.
 
 Contract notes:
-- Split env files: loads .env.admin (host-only admin creds) and .env.airflow (runtime config).
-  Refuses to run if admin or stage-key credentials are leaked into .env.airflow.
+- Split env files: loads .env.admin (host-only admin creds) and .env (runtime config).
+  Refuses to run if admin or stage-key credentials are leaked into .env.
 - Declared PK/UNIQUE/FK constraints on standard Snowflake tables are informational metadata
   only and are NOT enforced by Snowflake. Downstream A4 distinct-count and duplicate-detection
   checks remain mandatory.
@@ -106,6 +106,8 @@ ORCHESTRATOR_TABLES: dict[tuple[str, str], tuple[str, ...]] = {
     ("OPS", "INGEST_REJECTS"): ("SELECT",),
     ("OPS", "RUN_LOG"): ("SELECT", "INSERT", "UPDATE"),
 }
+
+ORCHESTRATOR_READ_SCHEMAS: tuple[str, ...] = ("INTERMEDIATE",)
 
 DBT_SCHEMA_PRIVILEGES: tuple[str, ...] = (
     "USAGE",
@@ -450,9 +452,9 @@ def _parse_dbt_schemas(raw_value: str) -> tuple[str, ...]:
 
 
 def _load_split_env_files() -> None:
-    """Load split .env.admin (host-only) and .env.airflow (runtime), guarding against secret bleed."""
+    """Load split .env.admin (host-only) and .env (runtime), guarding against secret bleed."""
     admin_env = Path(os.getenv("SNOW_ADMIN_ENV_FILE") or (PROJECT_ROOT / ".env.admin"))
-    runtime_env = Path(os.getenv("SNOW_RUNTIME_ENV_FILE") or (PROJECT_ROOT / ".env.airflow"))
+    runtime_env = Path(os.getenv("SNOW_RUNTIME_ENV_FILE") or (PROJECT_ROOT / ".env"))
     legacy_env = PROJECT_ROOT / ".env"
 
     if runtime_env.is_file():
@@ -957,6 +959,23 @@ def verify_role_isolation(cur: SnowflakeCursor, settings: Settings, principal: S
         principal.role,
     )
 
+def _password_matches(settings: Settings, principal: ServicePrincipal) -> bool:
+    """Return True if principal can log in with its configured password."""
+    conn_kwargs: dict[str, Any] = {
+        **settings._base_kwargs(),
+        "user": principal.user,
+        "password": principal.password,
+        "role": "PUBLIC",
+        "application": f"s3_snowflake_{principal.label}_auth_check",
+    }
+    try:
+        with snowflake.connector.connect(**conn_kwargs):
+            return True
+    except snowflake.connector.errors.Error as exc:
+        if getattr(exc, "errno", None) == 390100:
+            return False
+        raise
+
 
 def ensure_service_principal(
     cur: SnowflakeCursor, settings: Settings, principal: ServicePrincipal
@@ -1028,6 +1047,31 @@ def ensure_service_principal(
                 f"Existing {principal.label} user '{principal.user}' is disabled. "
                 "Enable it before provisioning."
             )
+        existing_owner = str(users[0].get("owner", "")).upper()
+        if existing_owner and existing_owner not in {settings.security_role, "USERADMIN"}:
+            LOGGER.info(
+                "Transferring existing %s user '%s' ownership from %s to %s.",
+                principal.label,
+                principal.user,
+                existing_owner,
+                settings.security_role,
+            )
+            _use_role(cur, settings.admin_role)
+            cur.execute(
+                f"GRANT OWNERSHIP ON USER {principal.user} TO ROLE {settings.security_role} COPY CURRENT GRANTS"
+            )
+            _use_role(cur, settings.security_role)
+
+        cur.execute(
+            f"""
+            ALTER USER {principal.user} SET
+                DEFAULT_ROLE = {principal.role}
+                DEFAULT_WAREHOUSE = {settings.warehouse}
+                DEFAULT_NAMESPACE = {settings.database}.{principal.default_schema}
+                MUST_CHANGE_PASSWORD = FALSE
+            """
+        )
+
         if principal.uses_key_pair:
             pub_key_body = principal.derive_rsa_public_key_body()
             cur.execute(
@@ -1035,12 +1079,35 @@ def ensure_service_principal(
                 (pub_key_body,),
             )
             LOGGER.info(
-                "Verified %s user '%s' (synced TYPE=SERVICE and RSA_PUBLIC_KEY).",
+                "Verified %s user '%s' (synced TYPE=SERVICE, RSA_PUBLIC_KEY, and defaults).",
+                principal.label,
+                principal.user,
+            )
+        elif _password_matches(settings, principal):
+            LOGGER.info(
+                "Verified %s user '%s' (password already matches .env; defaults synced).",
                 principal.label,
                 principal.user,
             )
         else:
-            LOGGER.info("Verified %s user '%s' exists.", principal.label, principal.user)
+            try:
+                cur.execute(
+                    f"ALTER USER {principal.user} SET PASSWORD = %s",
+                    (principal.password,),
+                )
+            except snowflake.connector.errors.Error as exc:
+                if getattr(exc, "errno", None) == 3002 or "PRIOR_USE" in str(exc):
+                    raise RuntimeError(
+                        f"Snowflake rejected the password for {principal.label} user '{principal.user}' "
+                        f"because it was previously used (PRIOR_USE). Set a brand-new password for "
+                        f"{principal.user} in .env and rerun."
+                    ) from exc
+                raise
+            LOGGER.info(
+                "Verified %s user '%s' (updated mismatched password and defaults).",
+                principal.label,
+                principal.user,
+            )
 
     cur.execute(f"GRANT ROLE {principal.role} TO USER {principal.user}")
     verify_role_isolation(cur, settings, principal)
@@ -1903,8 +1970,11 @@ def reconcile_loader_permissions(cur: SnowflakeCursor, settings: Settings) -> No
 def reconcile_orchestrator_permissions(cur: SnowflakeCursor, settings: Settings) -> None:
     if settings.orchestrator is None:
         return
+    _use_role(cur, settings.security_role)
     db = settings.database
-    expected: set[tuple[str, str, str]] = {
+    role = settings.orchestrator.role
+
+    expected_exact: set[tuple[str, str, str]] = {
         ("WAREHOUSE", settings.warehouse, "USAGE"),
         ("WAREHOUSE", settings.warehouse, "OPERATE"),
         ("DATABASE", db, "USAGE"),
@@ -1913,9 +1983,64 @@ def reconcile_orchestrator_permissions(cur: SnowflakeCursor, settings: Settings)
     }
     for (schema_name, table_name), privileges in ORCHESTRATOR_TABLES.items():
         for priv in privileges:
-            expected.add(("TABLE", f"{db}.{schema_name}.{table_name}", priv))
+            expected_exact.add(("TABLE", f"{db}.{schema_name}.{table_name}", priv))
 
-    _reconcile_exact_grants(cur, settings, settings.orchestrator.role, expected, "orchestrator")
+    read_schemas = tuple(s for s in ORCHESTRATOR_READ_SCHEMAS if s in settings.dbt_schemas)
+    for schema_name in read_schemas:
+        expected_exact.add(("SCHEMA", f"{db}.{schema_name}", "USAGE"))
+
+    # 1. Grant required privileges FIRST (no privilege-drop window)
+    for obj_type, obj_name, priv in sorted(expected_exact):
+        sql_type = REVOKE_OBJECT_TYPE_SQL[obj_type]
+        cur.execute(f"GRANT {priv} ON {sql_type} {obj_name} TO ROLE {role}")
+
+    for schema_name in read_schemas:
+        schema_fqn = f"{db}.{schema_name}"
+        cur.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema_fqn} TO ROLE {role}")
+        cur.execute(f"GRANT SELECT ON ALL VIEWS IN SCHEMA {schema_fqn} TO ROLE {role}")
+        cur.execute(f"GRANT SELECT ON FUTURE TABLES IN SCHEMA {schema_fqn} TO ROLE {role}")
+        cur.execute(f"GRANT SELECT ON FUTURE VIEWS IN SCHEMA {schema_fqn} TO ROLE {role}")
+
+    # 2. Revoke anything outside expected_exact or read-only SELECT on read_schemas
+    read_prefixes = tuple(f"{db}.{s}." for s in read_schemas)
+
+    def _is_allowed(grant: tuple[str, str, str]) -> bool:
+        if grant in expected_exact:
+            return True
+        obj_type, obj_name, priv = grant
+        return (
+            obj_type in {"TABLE", "VIEW"}
+            and priv == "SELECT"
+            and obj_name.startswith(read_prefixes)
+        )
+
+    cur.execute(f"SHOW GRANTS TO ROLE {role}")
+    current_grants = {_normalize_grant_tuple(r) for r in _fetch_dicts(cur)}
+    to_remove = sorted(g for g in current_grants if not _is_allowed(g))
+    for obj_type, obj_name, priv in to_remove:
+        _revoke_grant_tuple(cur, role, obj_type, obj_name, priv)
+
+    # 3. Verify final state
+    cur.execute(f"SHOW GRANTS TO ROLE {role}")
+    final_grants = {_normalize_grant_tuple(r) for r in _fetch_dicts(cur)}
+    missing = sorted(expected_exact - final_grants)
+    prohibited = sorted(g for g in final_grants if not _is_allowed(g))
+    if missing or prohibited:
+        details: list[str] = []
+        if missing:
+            details.append("missing: " + "; ".join(f"{o} {n} {p}" for o, n, p in missing))
+        if prohibited:
+            details.append("prohibited: " + "; ".join(f"{o} {n} {p}" for o, n, p in prohibited))
+        raise RuntimeError("orchestrator permission verification failed: " + " | ".join(details))
+
+    LOGGER.info(
+        "Reconciled & verified grants for orchestrator role '%s' "
+        "(read schemas: %s; revoked=%d, total=%d).",
+        role,
+        ", ".join(read_schemas) or "none",
+        len(to_remove),
+        len(final_grants),
+    )
 
 
 def reconcile_dbt_permissions(cur: SnowflakeCursor, settings: Settings) -> None:
@@ -2204,7 +2329,7 @@ def verify_loader_capabilities(settings: Settings) -> None:
 
 
 def verify_orchestrator_capabilities(settings: Settings) -> None:
-    """Exercise Airflow orchestrator RUN_LOG writes and audit/Bronze reads in a rollback-only tx."""
+    """Exercise Airflow orchestrator RUN_LOG writes and audit/Bronze/read-schema reads."""
     if settings.orchestrator is None:
         return
 
@@ -2242,6 +2367,11 @@ def verify_orchestrator_capabilities(settings: Settings) -> None:
             cur.execute("SELECT COUNT(*) FROM OPS.INGEST_REJECTS")
             cur.execute("SELECT COUNT(*) FROM RAW.RAW_EVENTS")
             conn.rollback()
+
+            for read_schema in ORCHESTRATOR_READ_SCHEMAS:
+                if read_schema in settings.dbt_schemas:
+                    cur.execute(f"SHOW TABLES IN SCHEMA {settings.database}.{read_schema}")
+                    cur.execute(f"SHOW VIEWS IN SCHEMA {settings.database}.{read_schema}")
     except Exception as exc:
         if conn is not None:
             try:

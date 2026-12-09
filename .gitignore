@@ -11,4 +11,4 @@ wheels/
 
 # Secrets
 .env.admin
-.env.airflow
+.env

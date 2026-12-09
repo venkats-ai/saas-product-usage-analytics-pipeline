@@ -4,7 +4,7 @@ Architecture contract:
 - Only manifests discovered under S3_MANIFEST_PREFIX trigger ingestion.
 - Each manifest lists exact S3 object keys under S3_SOURCE_PREFIX.
 - Files are immutable and identified by (SOURCE_BUCKET, SOURCE_OBJECT_KEY).
-- Runtime configuration is loaded from .env.airflow only (never .env.admin).
+- Runtime configuration is loaded from .env only (never .env.admin).
 - Supports two execution paths selected via --load-mode (or INGESTION_LOAD_MODE):
   1. copy_into (fast path with exact fallback):
      - HeadObject verifies size_bytes, optional ETag, and latest S3 VersionId.
@@ -82,9 +82,9 @@ ADMIN_ONLY_ENV_KEYS: tuple[str, ...] = (
 
 
 def _load_runtime_env() -> None:
-    """Load runtime-only .env.airflow (never .env.admin); fallback to .env if absent."""
+    """Load runtime-only .env (never .env.admin); fallback to .env if absent."""
     runtime_env = Path(
-        os.getenv("SNOW_RUNTIME_ENV_FILE") or (PROJECT_ROOT / ".env.airflow")
+        os.getenv("SNOW_RUNTIME_ENV_FILE") or (PROJECT_ROOT / ".env")
     )
     legacy_env = PROJECT_ROOT / ".env"
 
@@ -307,7 +307,7 @@ class Settings:
             missing.append("SNOW_LOADER_PASSWORD (or SNOW_LOADER_PRIVATE_KEY_PATH)")
         if missing:
             raise RuntimeError(
-                "Missing required .env.airflow / environment setting(s): "
+                "Missing required .env / environment setting(s): "
                 + ", ".join(missing)
                 + ". Runtime ingestion uses SNOW_LOADER_USER / SNOW_LOADER_ROLE / "
                 "(SNOW_LOADER_PASSWORD or SNOW_LOADER_PRIVATE_KEY_PATH); "
@@ -330,7 +330,7 @@ class Settings:
 
     def validate_s3(self) -> None:
         if not self.s3_bucket:
-            raise RuntimeError("Missing required .env.airflow / environment setting: S3_BUCKET")
+            raise RuntimeError("Missing required .env / environment setting: S3_BUCKET")
         if not self.s3_manifest_suffix.startswith("."):
             raise RuntimeError("S3_MANIFEST_SUFFIX must start with '.', for example .json")
         if not self.supported_manifest_versions:
