@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Greenfield Native Snowflake infrastructure bootstrap and verifier.
 
 Designed to run from scratch on a brand-new Snowflake account with zero manual SQL.
